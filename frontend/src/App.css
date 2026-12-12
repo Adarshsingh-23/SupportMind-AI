@@ -119,11 +119,11 @@ button {
 
 .settings {
   display: flex;
-  align-items: center;
+  align-items: left;
   gap: 12px;
   width: 100%;
   padding: 12px;
-  color: #aaa8bd;
+  color: #0b0b0b;
   border: none;
   background: transparent;
   margin-bottom: 18px;

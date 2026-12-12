@@ -67,7 +67,7 @@ function App() {
           </div>
         </div>
 
-        <div className="sidebar-bottom">
+        <div className="sidebar-left">
           <button className="settings">
             <Settings size={18} />
             Settings
