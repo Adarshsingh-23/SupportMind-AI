@@ -1,118 +1,62 @@
-# SupportMind AI 🤖
+# SupportMind AI
 
-SupportMind AI is a project I'm building to make customer support easier and more efficient. The goal is to create an AI-powered assistant that can understand customer questions and provide helpful, relevant responses.
+SupportMind AI is a customer-support chat interface prototype with a small FastAPI service. The frontend currently demonstrates the chat experience with local, simulated replies; it is **not yet connected to an AI model or the backend**.
 
-I'm building it step by step, starting with the backend and gradually adding AI capabilities.
+## What is implemented
 
-## 🎯 Project Goal
+- React and Vite chat interface with suggested support topics and a responsive layout.
+- Local in-memory message state for the current browser session.
+- FastAPI welcome, health, and `POST /chat` endpoints. The chat route selects canned replies with basic keyword matching.
+- Interactive API documentation at `/docs`.
 
-The main goal is to build a customer support assistant that can:
+LLM responses, a knowledge base, conversation persistence, and frontend-to-backend integration are not implemented yet. The chat endpoint is rule-based, not an AI model.
 
-- Understand customer queries.
-- Provide useful and relevant answers.
-- Find information from a knowledge base.
-- Maintain conversation context.
-- Make customer support faster and easier.
-
-## 🛠️ Tech Stack
-
-**Currently using:**
-- Python
-- FastAPI
-- Uvicorn
-
-**Planned technologies:**
-- React.js
-- Large Language Models (LLMs)
-- Retrieval-Augmented Generation (RAG)
-- Vector Database
-
-## 📁 Project Structure
+## Project structure
 
 ```text
-supportmind-ai/
-│
-├── backend/
-│   ├── main.py
-│   └── requirements.txt
-│
-├── frontend/
-│
-├── docs/
-│   └── project-overview.md
-│
-├── .gitignore
-└── README.md
+backend/
+  __init__.py             Marks backend as a Python package
+  main.py                 FastAPI app, keyword-based replies, and endpoints
+  requirements.txt        Python backend dependencies
+frontend/
+  index.html              Vite HTML entry point
+  package.json            Frontend scripts and dependencies
+  src/
+    main.jsx              React entry point
+    App.jsx               Chat interface and local state
+    App.css               Chat layout and component styles
+    index.css             Global styles
+.gitignore                Generated and local-only files to ignore
+README.md                 Project setup and status
 ```
 
-## 🚀 Getting Started
+## Run locally
 
-### 1. Clone the repository
+### Backend
 
-```bash
-git clone https://github.com/Adarshsingh-23/SupportMind-AI.git
-cd SupportMind-AI
-```
-
-### 2. Create a virtual environment
-
-```bash
-python -m venv .venv
-```
-
-### 3. Activate the environment
-
-**Windows PowerShell:**
+From the repository root, create and activate a virtual environment, then install the backend dependencies:
 
 ```powershell
-.venv\Scripts\Activate.ps1
-```
-
-### 4. Install dependencies
-
-```bash
-pip install -r backend/requirements.txt
-```
-
-### 5. Run the backend
-
-```bash
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r backend\requirements.txt
 uvicorn backend.main:app --reload
 ```
 
-The API will be available at:
+The API runs at `http://127.0.0.1:8000`. Open `http://127.0.0.1:8000/docs` for the interactive API docs.
 
-`http://127.0.0.1:8000`
+### Frontend
 
-API documentation:
+In a second terminal:
 
-`http://127.0.0.1:8000/docs`
+```powershell
+cd frontend
+npm install
+npm run dev
+```
 
-## 📌 Current Progress
+Open the local URL printed by Vite. The frontend currently runs independently from the backend.
 
-- [x] Project structure created
-- [x] Python virtual environment configured
-- [x] FastAPI installed
-- [x] Basic backend API created
-- [x] Home and health endpoints added
-- [ ] React frontend
-- [ ] LLM integration
-- [ ] RAG implementation
-- [ ] Knowledge base integration
-- [ ] Conversation history
+## Developer
 
-## 📅 Development Approach
-
-I'm developing SupportMind AI step by step, focusing on understanding each technology while building a practical project.
-
-I'll keep updating this repository as new features are implemented.
-
-## 👨‍💻 Developer
-
-**Adarsh Singh**
-
-GitHub: [@Adarshsingh-23](https://github.com/Adarshsingh-23)
-
----
-
-*This project is currently under development. More features will be added as development progresses.*
+Adarsh Singh · [@Adarshsingh-23](https://github.com/Adarshsingh-23)

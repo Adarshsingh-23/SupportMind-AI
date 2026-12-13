@@ -8,4 +8,5 @@ body,
 
 body {
   min-width: 320px;
+  font-family: Inter, "Segoe UI", Arial, sans-serif;
 }
