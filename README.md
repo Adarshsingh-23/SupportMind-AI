@@ -1,40 +1,52 @@
 # SupportMind AI
 
-SupportMind AI is a customer-support chat interface prototype with a small FastAPI service. The frontend currently demonstrates the chat experience with local, simulated replies; it is **not yet connected to an AI model or the backend**.
+SupportMind AI is a full-stack customer-support chat assistant built with **React + Vite** and **FastAPI**, powered by the **Google Gemini Interactions API** (`google-genai`).
 
 ## What is implemented
 
-- React and Vite chat interface with suggested support topics and a responsive layout.
-- Local in-memory message state for the current browser session.
-- FastAPI welcome, health, and `POST /chat` endpoints. The chat route selects canned replies with basic keyword matching.
-- Interactive API documentation at `/docs`.
-
-LLM responses, a knowledge base, conversation persistence, and frontend-to-backend integration are not implemented yet. The chat endpoint is rule-based, not an AI model.
+- **Authentication (Sign Up / Log In / Log Out):** SQLite-backed user accounts (`POST /auth/signup`, `POST /auth/login`, `GET /auth/me`, `POST /auth/logout`) with salted `scrypt` password hashing and Bearer session tokens protecting `/chat` and `/chat/stream`.
+- **Real-Time Streaming Chat (`POST /chat/stream` & `POST /chat`):** Connects to `gemini-4-hydrogen` via the official `google-genai` Interactions API with a warm, human-like support persona (`Riya`) personalized with the user's name.
+- **Multi-Turn Conversation Memory:** Sends prior conversation turns (`history`) so the assistant remembers earlier messages in the thread.
+- **Topic-Aware Support Context:** Allows selecting a support topic (`Account help`, `Billing & payments`, `Order update`, `Password reset`, `General support`) and passes it to the backend.
+- **Polished Chat UX:** Animated typing dots, message timestamps, Markdown rendering (`react-markdown`), Copy/Retry actions, sidebar chat search, and Light/Dark mode toggle.
+- **Saved Recent Chats:** Persists recent conversations in browser `localStorage` with one-click switching and deletion.
+- **Interactive API Docs:** Available at `/docs` (`GET /`, `GET /health`, `POST /chat`).
 
 ## Project structure
 
 ```text
 backend/
   __init__.py             Marks backend as a Python package
-  main.py                 FastAPI app, keyword-based replies, and endpoints
+  .env                    Local environment file containing GEMINI_API_KEY (gitignored)
+  auth.py                 SQLite user accounts, password hashing, and session tokens
+  main.py                 FastAPI app, auth routes, Gemini Interactions chat, and health endpoints
   requirements.txt        Python backend dependencies
 frontend/
   index.html              Vite HTML entry point
   package.json            Frontend scripts and dependencies
   src/
     main.jsx              React entry point
-    App.jsx               Chat interface and local state
-    App.css               Chat layout and component styles
+    AuthScreen.jsx        Login and sign-up screen
+    App.jsx               Auth gate, chat interface, Markdown rendering, and localStorage history
+    App.css               Auth, chat layout, and component styles
     index.css             Global styles
 .gitignore                Generated and local-only files to ignore
-README.md                 Project setup and status
+README.md                 Project setup and documentation
 ```
 
 ## Run locally
 
-### Backend
+### 1. Configure Gemini API Key
 
-From the repository root, create and activate a virtual environment, then install the backend dependencies:
+Create `backend/.env` and add your API key from [Google AI Studio](https://aistudio.google.com/):
+
+```env
+GEMINI_API_KEY=your_api_key_here
+```
+
+### 2. Backend
+
+From the repository root, create and activate a virtual environment, install dependencies, and start FastAPI:
 
 ```powershell
 python -m venv .venv
@@ -45,7 +57,7 @@ uvicorn backend.main:app --reload
 
 The API runs at `http://127.0.0.1:8000`. Open `http://127.0.0.1:8000/docs` for the interactive API docs.
 
-### Frontend
+### 3. Frontend
 
 In a second terminal:
 
@@ -55,7 +67,7 @@ npm install
 npm run dev
 ```
 
-Open the local URL printed by Vite. The frontend currently runs independently from the backend.
+Open `http://localhost:5173` in your browser.
 
 ## Developer
 
