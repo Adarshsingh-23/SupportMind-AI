@@ -21,5 +21,6 @@ client = MongoClient(
 db = client[DATABASE_NAME]
 
 users_collection = db["users"]
+sessions_collection = db["sessions"]
 conversations_collection = db["conversations"]
 messages_collection = db["messages"]

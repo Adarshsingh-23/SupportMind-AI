@@ -2,16 +2,20 @@ import hashlib
 import hmac
 import re
 import secrets
-import sqlite3
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Optional
 
+from bson import ObjectId
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel
 
-DB_PATH = Path(__file__).resolve().with_name("supportmind.db")
+try:
+    from backend.database import sessions_collection, users_collection
+except ImportError:
+    from database import sessions_collection, users_collection
+
 SESSION_TTL_DAYS = 7
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
@@ -30,43 +34,16 @@ class LoginRequest(BaseModel):
 
 
 class UserOut(BaseModel):
-    id: int
+    id: str
     name: str
     email: str
 
 
-def _get_connection() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
 def init_auth_db() -> None:
-    """Create the users and sessions tables if they do not exist."""
-    with _get_connection() as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
-        )
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS sessions (
-                token_hash TEXT PRIMARY KEY,
-                user_id INTEGER NOT NULL,
-                expires_at TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-            )
-            """
-        )
+    """Create the indexes required by MongoDB authentication collections."""
+    users_collection.create_index("email", unique=True)
+    sessions_collection.create_index("token_hash", unique=True)
+    sessions_collection.create_index("expires_at", expireAfterSeconds=0)
 
 
 def _hash_password(password: str, salt: Optional[str] = None) -> str:
@@ -96,16 +73,17 @@ def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
-def _create_session(conn: sqlite3.Connection, user_id: int) -> str:
+def _create_session(user_id: ObjectId) -> str:
     raw_token = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(days=SESSION_TTL_DAYS)
-    conn.execute(
-        """
-        INSERT INTO sessions (token_hash, user_id, expires_at, created_at)
-        VALUES (?, ?, ?, ?)
-        """,
-        (_hash_token(raw_token), user_id, expires_at.isoformat(), now.isoformat()),
+    sessions_collection.insert_one(
+        {
+            "token_hash": _hash_token(raw_token),
+            "user_id": user_id,
+            "expires_at": expires_at,
+            "created_at": now,
+        }
     )
     return raw_token
 
@@ -123,26 +101,25 @@ def signup_user(payload: SignupRequest) -> dict:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
 
     password_hash = _hash_password(password)
-    now = datetime.now(timezone.utc).isoformat()
-
-    with _get_connection() as conn:
-        existing = conn.execute("SELECT id FROM users WHERE email = ?", (email,)).fetchone()
-        if existing:
-            raise HTTPException(status_code=409, detail="An account with this email already exists.")
-
-        cursor = conn.execute(
-            """
-            INSERT INTO users (name, email, password_hash, created_at)
-            VALUES (?, ?, ?, ?)
-            """,
-            (name, email, password_hash, now),
+    now = datetime.now(timezone.utc)
+    try:
+        result = users_collection.insert_one(
+            {
+                "name": name,
+                "email": email,
+                "password_hash": password_hash,
+                "created_at": now,
+            }
         )
-        user_id = cursor.lastrowid
-        token = _create_session(conn, user_id)
+    except DuplicateKeyError:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    user_id = result.inserted_id
+    token = _create_session(user_id)
 
     return {
         "token": token,
-        "user": {"id": user_id, "name": name, "email": email},
+        "user": {"id": str(user_id), "name": name, "email": email},
     }
 
 
@@ -153,29 +130,23 @@ def login_user(payload: LoginRequest) -> dict:
     if not email or not password:
         raise HTTPException(status_code=400, detail="Email and password are required.")
 
-    with _get_connection() as conn:
-        row = conn.execute(
-            "SELECT id, name, email, password_hash FROM users WHERE email = ?",
-            (email,),
-        ).fetchone()
+    row = users_collection.find_one({"email": email})
+    if not row or not _verify_password(password, row["password_hash"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password.",
+        )
 
-        if not row or not _verify_password(password, row["password_hash"]):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid email or password.",
-            )
-
-        token = _create_session(conn, row["id"])
+    token = _create_session(row["_id"])
 
     return {
         "token": token,
-        "user": {"id": row["id"], "name": row["name"], "email": row["email"]},
+        "user": {"id": str(row["_id"]), "name": row["name"], "email": row["email"]},
     }
 
 
 def revoke_session(token: str) -> None:
-    with _get_connection() as conn:
-        conn.execute("DELETE FROM sessions WHERE token_hash = ?", (_hash_token(token),))
+    sessions_collection.delete_one({"token_hash": _hash_token(token)})
 
 
 def get_current_user(
@@ -189,29 +160,29 @@ def get_current_user(
 
     token_hash = _hash_token(credentials.credentials)
     now = datetime.now(timezone.utc)
+    session = sessions_collection.find_one({"token_hash": token_hash})
+    if not session:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or invalid. Please log in again.",
+        )
 
-    with _get_connection() as conn:
-        row = conn.execute(
-            """
-            SELECT u.id, u.name, u.email, s.expires_at
-            FROM sessions s
-            JOIN users u ON u.id = s.user_id
-            WHERE s.token_hash = ?
-            """,
-            (token_hash,),
-        ).fetchone()
+    expires_at = session["expires_at"]
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if expires_at <= now:
+        sessions_collection.delete_one({"_id": session["_id"]})
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired. Please log in again.",
+        )
 
-        if not row:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session expired or invalid. Please log in again.",
-            )
+    user = users_collection.find_one({"_id": session["user_id"]})
+    if not user:
+        sessions_collection.delete_one({"_id": session["_id"]})
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session expired or invalid. Please log in again.",
+        )
 
-        if datetime.fromisoformat(row["expires_at"]) <= now:
-            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Session expired. Please log in again.",
-            )
-
-    return UserOut(id=row["id"], name=row["name"], email=row["email"])
+    return UserOut(id=str(user["_id"]), name=user["name"], email=user["email"])

@@ -1,6 +1,8 @@
+
 import json
 import logging
 import os
+import time
 from pathlib import Path
 from typing import Iterator, Literal
 
@@ -40,7 +42,7 @@ except ImportError:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Load backend/.env first, then fallback to root .env if present
+# Load environment variables
 load_dotenv(Path(__file__).resolve().with_name(".env"))
 load_dotenv()
 
@@ -51,6 +53,7 @@ if not api_key:
     raise RuntimeError("GEMINI_API_KEY missing from .env")
 
 client = genai.Client(api_key=api_key)
+GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 SYSTEM_INSTRUCTION = (
     "You are Riya, a friendly and calm customer support specialist at SupportMind. "
@@ -59,6 +62,7 @@ SYSTEM_INSTRUCTION = (
     "'As an AI' or repetitive filler openings, and naturally match the customer's "
     "language (English or Hinglish) when they use it."
 )
+
 
 # Request Models
 class HistoryMessage(BaseModel):
@@ -70,6 +74,7 @@ class ChatRequest(BaseModel):
     message: str
     history: list[HistoryMessage] = Field(default_factory=list)
     topic: str | None = None
+
 
 # FastAPI Application
 app = FastAPI(
@@ -88,14 +93,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 # Gemini Response Logic
-def build_conversation_steps(message: str, history: list[HistoryMessage]) -> list[dict]:
+def build_conversation_steps(
+    message: str,
+    history: list[HistoryMessage]
+) -> list[dict]:
     steps: list[dict] = []
+
     for item in history[-40:]:
         text = item.text.strip()
+
         if not text:
             continue
+
         step_type = "user_input" if item.sender == "user" else "model_output"
+
         steps.append({
             "type": step_type,
             "content": [{"type": "text", "text": text}],
@@ -105,16 +118,23 @@ def build_conversation_steps(message: str, history: list[HistoryMessage]) -> lis
         "type": "user_input",
         "content": [{"type": "text", "text": message}],
     })
+
     return steps
 
 
-def build_system_instruction(topic: str | None = None, user_name: str | None = None) -> str:
+def build_system_instruction(
+    topic: str | None = None,
+    user_name: str | None = None
+) -> str:
     parts = [SYSTEM_INSTRUCTION]
+
     if user_name and user_name.strip():
         first_name = user_name.strip().split()[0]
         parts.append(f"Customer's first name: {first_name}.")
+
     if topic and topic.strip():
         parts.append(f"Current support topic: {topic.strip()}.")
+
     return " ".join(parts)
 
 
@@ -124,13 +144,24 @@ def generate_reply(
     topic: str | None = None,
     user_name: str | None = None,
 ) -> str:
+
     conversation_input = build_conversation_steps(message, history or [])
     system_instruction = build_system_instruction(topic, user_name)
 
+    # Measure Gemini API latency
+    start_time = time.perf_counter()
+
     interaction = client.interactions.create(
-        model="gemini-4-hydrogen",
+        model=GEMINI_MODEL,
         input=conversation_input,
         system_instruction=system_instruction,
+    )
+
+    gemini_time = time.perf_counter() - start_time
+
+    logger.info(
+        "Gemini response generation completed in %.2f seconds",
+        gemini_time
     )
 
     if not interaction.output_text:
@@ -145,30 +176,48 @@ def stream_reply(
     topic: str | None = None,
     user_name: str | None = None,
 ) -> Iterator[str]:
+
     conversation_input = build_conversation_steps(message, history or [])
     system_instruction = build_system_instruction(topic, user_name)
+
     sent_any = False
+    start_time = time.perf_counter()
 
     try:
         for event in client.interactions.create(
-            model="gemini-4-hydrogen",
+            model=GEMINI_MODEL,
             input=conversation_input,
             system_instruction=system_instruction,
             stream=True,
         ):
-            if event.event_type == "step.delta" and getattr(event.delta, "type", None) == "text":
+            if (
+                event.event_type == "step.delta"
+                and getattr(event.delta, "type", None) == "text"
+            ):
                 chunk = getattr(event.delta, "text", "")
+
                 if chunk:
                     sent_any = True
                     yield json.dumps({"delta": chunk}) + "\n"
+
+        elapsed = time.perf_counter() - start_time
+
+        logger.info(
+            "Gemini streaming request completed in %.2f seconds",
+            elapsed
+        )
 
         if not sent_any:
             yield json.dumps({"error": "No response received from AI."}) + "\n"
         else:
             yield json.dumps({"done": True}) + "\n"
+
     except Exception as exc:
         logger.exception("Gemini streaming request failed: %s", exc)
-        yield json.dumps({"error": "AI service is temporarily unavailable."}) + "\n"
+        yield json.dumps({
+            "error": "AI service is temporarily unavailable."
+        }) + "\n"
+
 
 # Home API
 @app.get("/")
@@ -178,10 +227,12 @@ def home():
         "status": "running"
     }
 
+
 # Health API
 @app.get("/health")
 def health():
     return {"status": "healthy"}
+
 
 # Auth APIs
 @app.post("/auth/signup")
@@ -200,21 +251,36 @@ def me(current_user: UserOut = Depends(get_current_user)):
 
 
 @app.post("/auth/logout")
-def logout(credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)):
+def logout(
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)
+):
     if credentials and credentials.scheme.lower() == "bearer":
         revoke_session(credentials.credentials)
+
     return {"status": "logged_out"}
 
 
 # Chat API
 @app.post("/chat")
-def chat(request: ChatRequest, current_user: UserOut = Depends(get_current_user)):
+def chat(
+    request: ChatRequest,
+    current_user: UserOut = Depends(get_current_user)
+):
     message = request.message.strip()
+
     if not message:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty."
+        )
 
     try:
-        reply = generate_reply(message, request.history, request.topic, current_user.name)
+        reply = generate_reply(
+            message,
+            request.history,
+            request.topic,
+            current_user.name
+        )
 
         return {
             "user_message": message,
@@ -223,22 +289,36 @@ def chat(request: ChatRequest, current_user: UserOut = Depends(get_current_user)
             "status": "success"
         }
 
-    except Exception as exc:
-        logger.exception("Gemini API request failed: %s", exc)
+    except Exception:
+        logger.exception("Gemini API request failed")
+
         raise HTTPException(
             status_code=502,
             detail="AI service is temporarily unavailable."
         )
 
 
+# Streaming Chat API
 @app.post("/chat/stream")
-def chat_stream(request: ChatRequest, current_user: UserOut = Depends(get_current_user)):
+def chat_stream(
+    request: ChatRequest,
+    current_user: UserOut = Depends(get_current_user)
+):
     message = request.message.strip()
+
     if not message:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+        raise HTTPException(
+            status_code=400,
+            detail="Message cannot be empty."
+        )
 
     return StreamingResponse(
-        stream_reply(message, request.history, request.topic, current_user.name),
+        stream_reply(
+            message,
+            request.history,
+            request.topic,
+            current_user.name
+        ),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache"},
     )
