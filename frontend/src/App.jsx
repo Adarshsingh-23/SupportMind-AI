@@ -263,6 +263,7 @@ function App() {
           message: prompt,
           history,
           topic,
+          conversation_id: chatId,
         }),
       });
 
@@ -334,13 +335,13 @@ function App() {
         const next = prev.map((item) =>
           item.id === assistantId
             ? {
-                id: `${Date.now()}-error`,
-                text: "Sorry, something went wrong. Please try again.",
-                sender: "assistant",
-                createdAt: Date.now(),
-                isError: true,
-                retryPrompt: prompt,
-              }
+              id: `${Date.now()}-error`,
+              text: "Sorry, something went wrong. Please try again.",
+              sender: "assistant",
+              createdAt: Date.now(),
+              isError: true,
+              retryPrompt: prompt,
+            }
             : item
         );
         upsertConversation(chatId, next, topic);

@@ -1,3 +1,10 @@
+from datetime import datetime, timezone
+from bson import ObjectId
+
+try:
+    from backend.database import conversations_collection, messages_collection
+except ImportError:
+    from database import conversations_collection, messages_collection
 
 import json
 import logging
@@ -74,6 +81,60 @@ class ChatRequest(BaseModel):
     message: str
     history: list[HistoryMessage] = Field(default_factory=list)
     topic: str | None = None
+    conversation_id: str | None = None
+
+
+def save_message(
+    conversation_id: str,
+    user_id: str,
+    sender: Literal["user", "assistant"],
+    message_text: str,
+    topic: str | None = None,
+):
+    if not conversation_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Conversation ID is required."
+        )
+
+    user_object_id = ObjectId(user_id)
+    now = datetime.now(timezone.utc)
+
+    conversation = conversations_collection.find_one(
+        {"_id": conversation_id}
+    )
+
+    if conversation and conversation.get("user_id") != user_object_id:
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot access this conversation."
+        )
+
+    if not conversation:
+        conversations_collection.insert_one({
+            "_id": conversation_id,
+            "user_id": user_object_id,
+            "title": message_text[:60] if sender == "user" else "New Chat",
+            "topic": topic,
+            "created_at": now,
+            "updated_at": now,
+        })
+    else:
+        conversations_collection.update_one(
+            {"_id": conversation_id},
+            {"$set": {
+                "updated_at": now,
+                "topic": topic,
+            }}
+        )
+
+    messages_collection.insert_one({
+        "conversation_id": conversation_id,
+        "user_id": user_object_id,
+        "sender": sender,
+        "text": message_text,
+        "created_at": now,
+    })
 
 
 # FastAPI Application
@@ -299,6 +360,54 @@ def chat(
 
 
 # Streaming Chat API
+def stream_and_save(
+    message,
+    history,
+    topic,
+    user_name,
+    conversation_id,
+    user_id
+):
+    # Save user message
+    save_message(
+        conversation_id,
+        user_id,
+        "user",
+        message,
+        topic
+    )
+
+    assistant_response = ""
+
+    # Stream Gemini response
+    for chunk in stream_reply(
+        message,
+        history,
+        topic,
+        user_name
+    ):
+        try:
+            data = json.loads(chunk)
+
+            if "delta" in data:
+                assistant_response += data["delta"]
+
+            # Save complete AI response
+            if data.get("done") and assistant_response:
+                save_message(
+                    conversation_id,
+                    user_id,
+                    "assistant",
+                    assistant_response,
+                    topic
+                )
+
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        yield chunk
+
+
 @app.post("/chat/stream")
 def chat_stream(
     request: ChatRequest,
@@ -312,12 +421,27 @@ def chat_stream(
             detail="Message cannot be empty."
         )
 
+    # Keep existing streaming working until frontend sends conversation_id
+    if not request.conversation_id:
+        return StreamingResponse(
+            stream_reply(
+                message,
+                request.history,
+                request.topic,
+                current_user.name
+            ),
+            media_type="application/x-ndjson",
+            headers={"Cache-Control": "no-cache"},
+        )
+
     return StreamingResponse(
-        stream_reply(
+        stream_and_save(
             message,
             request.history,
             request.topic,
-            current_user.name
+            current_user.name,
+            request.conversation_id,
+            current_user.id
         ),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache"},
