@@ -116,6 +116,7 @@ def save_message(
             "user_id": user_object_id,
             "title": message_text[:60] if sender == "user" else "New Chat",
             "topic": topic,
+            "last_message": message_text[:120],
             "created_at": now,
             "updated_at": now,
         })
@@ -125,6 +126,7 @@ def save_message(
             {"$set": {
                 "updated_at": now,
                 "topic": topic,
+                "last_message": message_text[:120],
             }}
         )
 
@@ -407,6 +409,104 @@ def stream_and_save(
 
         yield chunk
 
+@app.get("/conversations")
+def get_conversations(
+    current_user: UserOut = Depends(get_current_user)
+):
+    user_object_id = ObjectId(current_user.id)
+
+    conversations = conversations_collection.find(
+        {"user_id": user_object_id}
+    ).sort("updated_at", -1)
+
+    result = []
+
+    for conversation in conversations:
+        result.append({
+            "_id": str(conversation["_id"]),
+            "title": conversation.get("title", "New Chat"),
+            "topic": conversation.get("topic"),
+            "last_message": conversation.get("last_message", ""),
+            "created_at": conversation.get("created_at"),
+            "updated_at": conversation.get("updated_at"),
+        })
+
+    return result
+
+
+@app.get("/conversations/{conversation_id}/messages")
+def get_conversation_messages(
+    conversation_id: str,
+    current_user: UserOut = Depends(get_current_user)
+):
+    user_object_id = ObjectId(current_user.id)
+
+    conversation = conversations_collection.find_one({
+        "_id": conversation_id,
+        "user_id": user_object_id
+    })
+
+    if not conversation:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found."
+        )
+
+    messages = messages_collection.find({
+        "conversation_id": conversation_id,
+        "user_id": user_object_id
+    }).sort("created_at", 1)
+
+    result = []
+
+    for message in messages:
+        result.append({
+            "_id": str(message["_id"]),
+            "sender": message.get("sender"),
+            "text": message.get("text"),
+            "created_at": message.get("created_at"),
+        })
+
+    return result
+
+
+@app.delete("/conversations/{conversation_id}")
+def delete_conversation(
+    conversation_id: str,
+    current_user: UserOut = Depends(get_current_user)
+):
+    user_object_id = ObjectId(current_user.id)
+
+    result = conversations_collection.delete_one({
+        "_id": conversation_id,
+        "user_id": user_object_id
+    })
+
+    if result.deleted_count == 0:
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found."
+        )
+
+    messages_collection.delete_many({
+        "conversation_id": conversation_id,
+        "user_id": user_object_id
+    })
+
+    return {"status": "deleted", "conversation_id": conversation_id}
+
+
+@app.delete("/conversations")
+def delete_all_conversations(
+    current_user: UserOut = Depends(get_current_user)
+):
+    user_object_id = ObjectId(current_user.id)
+
+    conversations_collection.delete_many({"user_id": user_object_id})
+    messages_collection.delete_many({"user_id": user_object_id})
+
+    return {"status": "cleared"}
+
 
 @app.post("/chat/stream")
 def chat_stream(
@@ -432,6 +532,18 @@ def chat_stream(
             ),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache"},
+        )
+
+    existing_conversation = conversations_collection.find_one(
+        {"_id": request.conversation_id}
+    )
+    if (
+        existing_conversation
+        and existing_conversation.get("user_id") != ObjectId(current_user.id)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="You cannot access this conversation."
         )
 
     return StreamingResponse(
