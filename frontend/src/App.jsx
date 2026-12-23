@@ -35,21 +35,6 @@ const TOPICS = [
   "General support",
 ];
 
-function getStorageKey(userId) {
-  return `supportmind_conversations_v1_${userId}`;
-}
-
-function loadSavedConversations(userId) {
-  if (!userId) return [];
-  try {
-    const raw = localStorage.getItem(getStorageKey(userId));
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
 function buildConversationTitle(messages, fallbackTopic) {
   const firstUser = messages.find((m) => m.sender === "user");
   if (!firstUser) return fallbackTopic || "New conversation";
@@ -57,11 +42,42 @@ function buildConversationTitle(messages, fallbackTopic) {
   return clean.length > 34 ? `${clean.slice(0, 34)}...` : clean;
 }
 
-function getConversationPreview(messages) {
+function getConversationPreview(conv) {
+  const messages = conv.messages || [];
   const last = [...messages].reverse().find((m) => !m.isError && m.text?.trim());
-  if (!last) return "No messages yet";
-  const clean = last.text.replace(/\s+/g, " ").trim();
+  const raw = last ? last.text : conv.lastMessage;
+  if (!raw?.trim()) return "No messages yet";
+  const clean = raw.replace(/\s+/g, " ").trim();
   return clean.length > 40 ? `${clean.slice(0, 40)}...` : clean;
+}
+
+function mapConversationFromApi(conv) {
+  return {
+    id: conv._id,
+    title: conv.title || conv.topic || "New conversation",
+    topic: conv.topic || "Account help",
+    lastMessage: conv.last_message || "",
+    createdAt: conv.created_at,
+    updatedAt: conv.updated_at,
+    messages: null,
+  };
+}
+
+async function fetchUserConversations(authToken) {
+  const response = await fetch(`${API_URL}/conversations`, {
+    headers: { Authorization: `Bearer ${authToken}` },
+  });
+  if (response.status === 401) {
+    return { unauthorized: true, items: [] };
+  }
+  if (!response.ok) {
+    return { unauthorized: false, items: null };
+  }
+  const data = await response.json();
+  return {
+    unauthorized: false,
+    items: Array.isArray(data) ? data.map(mapConversationFromApi) : [],
+  };
 }
 
 function getInitials(name = "") {
@@ -97,6 +113,7 @@ function App() {
   const [activeChatId, setActiveChatId] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [messages, setMessages] = useState([]);
+  const [loadingMessages, setLoadingMessages] = useState(false);
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -104,6 +121,7 @@ function App() {
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
   const messagesEndRef = useRef(null);
+  const activeChatIdRef = useRef(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -116,12 +134,14 @@ function App() {
 
   const clearAuthState = () => {
     localStorage.removeItem(TOKEN_KEY);
+    activeChatIdRef.current = null;
     setToken("");
     setUser(null);
     setCheckingAuth(false);
     setConversations([]);
     setActiveChatId(null);
     setMessages([]);
+    setLoadingMessages(false);
     setInput("");
   };
 
@@ -139,9 +159,19 @@ function App() {
           throw new Error("Invalid session");
         }
         const data = await response.json();
+        const convResult = await fetchUserConversations(token);
         if (!cancelled) {
+          if (convResult.unauthorized) {
+            localStorage.removeItem(TOKEN_KEY);
+            setToken("");
+            setUser(null);
+            setConversations([]);
+            return;
+          }
           setUser(data.user);
-          setConversations(loadSavedConversations(data.user.id));
+          if (convResult.items) {
+            setConversations(convResult.items);
+          }
         }
       } catch {
         if (!cancelled) {
@@ -164,15 +194,6 @@ function App() {
   }, [token, user]);
 
   useEffect(() => {
-    if (!user?.id) return;
-    try {
-      localStorage.setItem(getStorageKey(user.id), JSON.stringify(conversations));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [conversations, user]);
-
-  useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, isLoading]);
 
@@ -181,21 +202,34 @@ function App() {
     if (!query) return conversations;
     return conversations.filter((conv) => {
       const titleMatch = conv.title?.toLowerCase().includes(query);
+      const previewMatch = conv.lastMessage?.toLowerCase().includes(query);
       const bodyMatch = (conv.messages || []).some((m) =>
         m.text?.toLowerCase().includes(query)
       );
-      return titleMatch || bodyMatch;
+      return titleMatch || previewMatch || bodyMatch;
     });
   }, [conversations, searchQuery]);
 
-  const handleAuthSuccess = ({ token: nextToken, user: nextUser }) => {
+  const handleAuthSuccess = async ({ token: nextToken, user: nextUser }) => {
     localStorage.setItem(TOKEN_KEY, nextToken);
     setToken(nextToken);
     setUser(nextUser);
-    setConversations(loadSavedConversations(nextUser.id));
+    setConversations([]);
     setActiveChatId(null);
     setMessages([]);
     setCheckingAuth(false);
+    try {
+      const convResult = await fetchUserConversations(nextToken);
+      if (convResult.unauthorized) {
+        clearAuthState();
+        return;
+      }
+      if (convResult.items) {
+        setConversations(convResult.items);
+      }
+    } catch {
+      // Keep empty list if network fails
+    }
   };
 
   const handleLogout = async () => {
@@ -222,17 +256,22 @@ function App() {
       return copy;
     });
 
+    const lastNonError = [...cleanMessages]
+      .reverse()
+      .find((m) => !m.isError && m.text?.trim());
+
     const summary = {
       id: chatId,
       title: buildConversationTitle(cleanMessages, topic),
       topic,
+      lastMessage: lastNonError ? lastNonError.text : "",
       messages: cleanMessages,
       updatedAt: Date.now(),
     };
 
     setConversations((prev) => {
       const remaining = prev.filter((item) => item.id !== chatId);
-      return [summary, ...remaining].slice(0, 20);
+      return [summary, ...remaining];
     });
   };
 
@@ -354,10 +393,11 @@ function App() {
 
   const handleSend = async () => {
     const message = input.trim();
-    if (!message || isLoading) return;
+    if (!message || isLoading || loadingMessages) return;
 
     const chatId = activeChatId || `chat-${Date.now()}`;
     if (!activeChatId) {
+      activeChatIdRef.current = chatId;
       setActiveChatId(chatId);
     }
 
@@ -408,25 +448,117 @@ function App() {
   };
 
   const handleNewChat = () => {
+    activeChatIdRef.current = null;
     setActiveChatId(null);
     setMessages([]);
+    setLoadingMessages(false);
     setInput("");
     setActiveTopic("Account help");
     setTopicMenuOpen(false);
   };
 
-  const handleSelectConversation = (conv) => {
+  const handleSelectConversation = async (conv) => {
+    activeChatIdRef.current = conv.id;
     setActiveChatId(conv.id);
-    setMessages(conv.messages || []);
     setActiveTopic(conv.topic || "Account help");
     setTopicMenuOpen(false);
+
+    if (Array.isArray(conv.messages)) {
+      setLoadingMessages(false);
+      setMessages(conv.messages);
+      return;
+    }
+
+    setMessages([]);
+    setLoadingMessages(true);
+
+    try {
+      const response = await fetch(`${API_URL}/conversations/${conv.id}/messages`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (response.status === 401) {
+        clearAuthState();
+        return;
+      }
+
+      if (!response.ok) {
+        throw new Error("Failed to load conversation messages");
+      }
+
+      const data = await response.json();
+      const loadedMessages = Array.isArray(data)
+        ? data.map((msg) => ({
+            id: msg._id,
+            sender: msg.sender,
+            text: msg.text,
+            createdAt: msg.created_at,
+          }))
+        : [];
+
+      setConversations((prev) =>
+        prev.map((item) =>
+          item.id === conv.id ? { ...item, messages: loadedMessages } : item
+        )
+      );
+      if (activeChatIdRef.current === conv.id) {
+        setMessages(loadedMessages);
+      }
+    } catch (error) {
+      console.error("Failed to load messages:", error);
+    } finally {
+      if (activeChatIdRef.current === conv.id) {
+        setLoadingMessages(false);
+      }
+    }
   };
 
-  const handleDeleteConversation = (event, chatId) => {
+  const handleDeleteConversation = async (event, chatId) => {
     event.stopPropagation();
-    setConversations((prev) => prev.filter((item) => item.id !== chatId));
-    if (activeChatId === chatId) {
+    try {
+      const response = await fetch(`${API_URL}/conversations/${chatId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (response.status === 401) {
+        clearAuthState();
+        return;
+      }
+
+      if (!response.ok && response.status !== 404) {
+        return;
+      }
+
+      setConversations((prev) => prev.filter((item) => item.id !== chatId));
+      if (activeChatId === chatId) {
+        handleNewChat();
+      }
+    } catch (error) {
+      console.error("Failed to delete conversation:", error);
+    }
+  };
+
+  const handleClearHistory = async () => {
+    try {
+      const response = await fetch(`${API_URL}/conversations`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (response.status === 401) {
+        clearAuthState();
+        return;
+      }
+
+      if (!response.ok) {
+        return;
+      }
+
+      setConversations([]);
       handleNewChat();
+    } catch (error) {
+      console.error("Failed to clear conversations:", error);
     }
   };
 
@@ -500,7 +632,7 @@ function App() {
                 <MessageSquare size={16} />
                 <span className="conversation-copy">
                   <strong>{conv.title}</strong>
-                  <small>{getConversationPreview(conv.messages || [])}</small>
+                  <small>{getConversationPreview(conv)}</small>
                 </span>
                 <button
                   type="button"
@@ -518,10 +650,7 @@ function App() {
         <div className="sidebar-footer">
           <button
             className="settings-btn"
-            onClick={() => {
-              setConversations([]);
-              handleNewChat();
-            }}
+            onClick={handleClearHistory}
             title="Clear saved chat history"
           >
             <Settings size={18} />
@@ -609,7 +738,11 @@ function App() {
         </header>
 
         <section className="chat-area">
-          {messages.length === 0 ? (
+          {loadingMessages ? (
+            <div className="welcome">
+              <p className="welcome-subtitle">Loading conversation...</p>
+            </div>
+          ) : messages.length === 0 ? (
             <div className="welcome">
               <div className="welcome-eyebrow">
                 <span><Search size={14} /></span>
@@ -727,7 +860,7 @@ function App() {
             <button
               className="send-btn"
               onClick={handleSend}
-              disabled={!input.trim() || isLoading}
+              disabled={!input.trim() || isLoading || loadingMessages}
               aria-label="Send message"
             >
               <Send size={18} />

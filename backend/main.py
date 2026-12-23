@@ -433,13 +433,14 @@ def get_conversations(
 
     return result
 
-
 @app.get("/conversations/{conversation_id}/messages")
 def get_conversation_messages(
     conversation_id: str,
     current_user: UserOut = Depends(get_current_user)
 ):
     user_object_id = ObjectId(current_user.id)
+    print("DEBUG USER ID:", user_object_id)
+    print("DEBUG CONVERSATION ID:", conversation_id)
 
     conversation = conversations_collection.find_one({
         "_id": conversation_id,
@@ -470,6 +471,7 @@ def get_conversation_messages(
     return result
 
 
+
 @app.delete("/conversations/{conversation_id}")
 def delete_conversation(
     conversation_id: str,
@@ -477,12 +479,12 @@ def delete_conversation(
 ):
     user_object_id = ObjectId(current_user.id)
 
-    result = conversations_collection.delete_one({
+    conversation = conversations_collection.find_one({
         "_id": conversation_id,
         "user_id": user_object_id
     })
 
-    if result.deleted_count == 0:
+    if not conversation:
         raise HTTPException(
             status_code=404,
             detail="Conversation not found."
@@ -493,7 +495,15 @@ def delete_conversation(
         "user_id": user_object_id
     })
 
-    return {"status": "deleted", "conversation_id": conversation_id}
+    conversations_collection.delete_one({
+        "_id": conversation_id,
+        "user_id": user_object_id
+    })
+
+    return {
+        "status": "deleted",
+        "conversation_id": conversation_id
+    }
 
 
 @app.delete("/conversations")

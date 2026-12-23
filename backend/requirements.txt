@@ -1,6 +1,7 @@
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
+certifi>=2024.0.0
 click==8.5.1
 fastapi==0.167.0
 google-genai>=3.8.0

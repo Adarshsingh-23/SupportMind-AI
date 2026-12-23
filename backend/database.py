@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import certifi
 from dotenv import load_dotenv
 from pymongo import MongoClient
 
@@ -15,7 +16,8 @@ if not MONGODB_URL:
 
 client = MongoClient(
     MONGODB_URL,
-    serverSelectionTimeoutMS=10000
+    tlsCAFile=certifi.where(),
+    serverSelectionTimeoutMS=10000,
 )
 
 db = client[DATABASE_NAME]
