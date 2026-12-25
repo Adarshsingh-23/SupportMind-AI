@@ -35,6 +35,18 @@ const TOPICS = [
   "General support",
 ];
 
+function getCurrentTimestamp() {
+  return Date.now();
+}
+
+function createChatId() {
+  return `chat-${Date.now()}`;
+}
+
+function createMessageId(suffix) {
+  return `${Date.now()}-${suffix}`;
+}
+
 function buildConversationTitle(messages, fallbackTopic) {
   const firstUser = messages.find((m) => m.sender === "user");
   if (!firstUser) return fallbackTopic || "New conversation";
@@ -266,7 +278,7 @@ function App() {
       topic,
       lastMessage: lastNonError ? lastNonError.text : "",
       messages: cleanMessages,
-      updatedAt: Date.now(),
+      updatedAt: getCurrentTimestamp(),
     };
 
     setConversations((prev) => {
@@ -277,8 +289,8 @@ function App() {
 
   const requestAssistantReply = async (chatId, prompt, history, topic) => {
     setIsLoading(true);
-    const assistantId = `${Date.now()}-assistant`;
-    const createdAt = Date.now();
+    const assistantId = createMessageId("assistant");
+    const createdAt = getCurrentTimestamp();
 
     setMessages((prev) => [
       ...prev,
@@ -374,10 +386,10 @@ function App() {
         const next = prev.map((item) =>
           item.id === assistantId
             ? {
-              id: `${Date.now()}-error`,
+              id: createMessageId("error"),
               text: "Sorry, something went wrong. Please try again.",
               sender: "assistant",
-              createdAt: Date.now(),
+              createdAt: getCurrentTimestamp(),
               isError: true,
               retryPrompt: prompt,
             }
@@ -395,7 +407,7 @@ function App() {
     const message = input.trim();
     if (!message || isLoading || loadingMessages) return;
 
-    const chatId = activeChatId || `chat-${Date.now()}`;
+    const chatId = activeChatId || createChatId();
     if (!activeChatId) {
       activeChatIdRef.current = chatId;
       setActiveChatId(chatId);
@@ -406,10 +418,10 @@ function App() {
       .map(({ sender, text }) => ({ sender, text }));
 
     const userMessage = {
-      id: `${Date.now()}-user`,
+      id: createMessageId("user"),
       text: message,
       sender: "user",
-      createdAt: Date.now(),
+      createdAt: getCurrentTimestamp(),
     };
 
     const nextMessages = [...messages, userMessage];
@@ -424,7 +436,7 @@ function App() {
   const handleRetry = async (errorMsg) => {
     if (isLoading || !errorMsg.retryPrompt) return;
 
-    const chatId = activeChatId || `chat-${Date.now()}`;
+    const chatId = activeChatId || createChatId();
     const withoutError = messages.filter((item) => item.id !== errorMsg.id);
     const history = withoutError
       .slice(0, -1)
