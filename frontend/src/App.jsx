@@ -38,18 +38,6 @@ const TOPICS = [
   "General support",
 ];
 
-function getCurrentTimestamp() {
-  return Date.now();
-}
-
-function createChatId() {
-  return `chat-${Date.now()}`;
-}
-
-function createMessageId(suffix) {
-  return `${Date.now()}-${suffix}`;
-}
-
 function parseStreamLine(line) {
   const trimmed = line.trim();
   if (!trimmed) return null;
@@ -331,7 +319,7 @@ function App() {
       topic,
       lastMessage: lastNonError ? lastNonError.text : "",
       messages: cleanMessages,
-      updatedAt: getCurrentTimestamp(),
+      updatedAt: Date.now(),
     };
 
     setConversations((prev) => {
@@ -355,8 +343,8 @@ function App() {
     setIsLoading(true);
     setStreamPhase("connecting");
     setMessagesError("");
-    const assistantId = createMessageId("assistant");
-    const createdAt = getCurrentTimestamp();
+    const assistantId = `${Date.now()}-assistant`;
+    const createdAt = Date.now();
     const placeholderMessage = {
       id: assistantId,
       text: "",
@@ -514,7 +502,7 @@ function App() {
     const message = input.trim();
     if (!message || isLoading || loadingMessages) return;
 
-    const chatId = activeChatId || createChatId();
+    const chatId = activeChatId || `chat-${Date.now()}`;
     if (!activeChatId) {
       activeChatIdRef.current = chatId;
       setActiveChatId(chatId);
@@ -525,10 +513,10 @@ function App() {
       .map(({ sender, text }) => ({ sender, text }));
 
     const userMessage = {
-      id: createMessageId("user"),
+      id: `${Date.now()}-user`,
       text: message,
       sender: "user",
-      createdAt: getCurrentTimestamp(),
+      createdAt: Date.now(),
     };
 
     const nextMessages = [...messages, userMessage];
@@ -544,7 +532,7 @@ function App() {
   const handleRetry = async (errorMsg) => {
     if (isLoading || !errorMsg.retryPrompt) return;
 
-    const chatId = activeChatId || createChatId();
+    const chatId = activeChatId || `chat-${Date.now()}`;
     if (!activeChatId) {
       activeChatIdRef.current = chatId;
       setActiveChatId(chatId);
@@ -632,11 +620,11 @@ function App() {
       const data = await response.json();
       const loadedMessages = Array.isArray(data)
         ? data.map((msg) => ({
-            id: msg._id,
-            sender: msg.sender,
-            text: msg.text,
-            createdAt: msg.created_at,
-          }))
+          id: msg._id,
+          sender: msg.sender,
+          text: msg.text,
+          createdAt: msg.created_at,
+        }))
         : [];
 
       setConversations((prev) =>
