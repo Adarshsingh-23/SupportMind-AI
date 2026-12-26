@@ -20,6 +20,9 @@ import {
   LogOut,
   Moon,
   Sun,
+  Square,
+  AlertCircle,
+  X,
 } from "lucide-react";
 import AuthScreen from "./AuthScreen";
 import "./App.css";
@@ -45,6 +48,12 @@ function createChatId() {
 
 function createMessageId(suffix) {
   return `${Date.now()}-${suffix}`;
+}
+
+function parseStreamLine(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  return JSON.parse(trimmed);
 }
 
 function buildConversationTitle(messages, fallbackTopic) {
@@ -122,18 +131,25 @@ function App() {
   const [checkingAuth, setCheckingAuth] = useState(() => Boolean(localStorage.getItem(TOKEN_KEY)));
 
   const [conversations, setConversations] = useState([]);
+  const [loadingConversations, setLoadingConversations] = useState(false);
+  const [conversationsError, setConversationsError] = useState("");
   const [activeChatId, setActiveChatId] = useState(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [messages, setMessages] = useState([]);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [messagesError, setMessagesError] = useState("");
   const [input, setInput] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [streamPhase, setStreamPhase] = useState("idle");
+  const [deletingChatId, setDeletingChatId] = useState(null);
+  const [clearingHistory, setClearingHistory] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeTopic, setActiveTopic] = useState("Account help");
   const [topicMenuOpen, setTopicMenuOpen] = useState(false);
   const [copiedId, setCopiedId] = useState(null);
   const messagesEndRef = useRef(null);
   const activeChatIdRef = useRef(null);
+  const streamAbortRef = useRef(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -144,18 +160,37 @@ function App() {
     }
   }, [theme]);
 
+  const abortActiveStream = () => {
+    if (streamAbortRef.current) {
+      streamAbortRef.current.abort();
+      streamAbortRef.current = null;
+    }
+  };
+
   const clearAuthState = () => {
+    abortActiveStream();
     localStorage.removeItem(TOKEN_KEY);
     activeChatIdRef.current = null;
     setToken("");
     setUser(null);
     setCheckingAuth(false);
     setConversations([]);
+    setLoadingConversations(false);
+    setConversationsError("");
     setActiveChatId(null);
     setMessages([]);
     setLoadingMessages(false);
+    setMessagesError("");
+    setIsLoading(false);
+    setStreamPhase("idle");
     setInput("");
   };
+
+  useEffect(() => {
+    return () => {
+      streamAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (!token || user) return;
@@ -163,6 +198,8 @@ function App() {
     let cancelled = false;
 
     const verifySession = async () => {
+      setLoadingConversations(true);
+      setConversationsError("");
       try {
         const response = await fetch(`${API_URL}/auth/me`, {
           headers: { Authorization: `Bearer ${token}` },
@@ -183,6 +220,8 @@ function App() {
           setUser(data.user);
           if (convResult.items) {
             setConversations(convResult.items);
+          } else {
+            setConversationsError("Could not load recent conversations.");
           }
         }
       } catch {
@@ -195,6 +234,7 @@ function App() {
       } finally {
         if (!cancelled) {
           setCheckingAuth(false);
+          setLoadingConversations(false);
         }
       }
     };
@@ -222,26 +262,39 @@ function App() {
     });
   }, [conversations, searchQuery]);
 
-  const handleAuthSuccess = async ({ token: nextToken, user: nextUser }) => {
-    localStorage.setItem(TOKEN_KEY, nextToken);
-    setToken(nextToken);
-    setUser(nextUser);
-    setConversations([]);
-    setActiveChatId(null);
-    setMessages([]);
-    setCheckingAuth(false);
+  const refreshConversations = async (authToken = token) => {
+    if (!authToken) return;
+    setLoadingConversations(true);
+    setConversationsError("");
     try {
-      const convResult = await fetchUserConversations(nextToken);
+      const convResult = await fetchUserConversations(authToken);
       if (convResult.unauthorized) {
         clearAuthState();
         return;
       }
       if (convResult.items) {
         setConversations(convResult.items);
+      } else {
+        setConversationsError("Could not load recent conversations.");
       }
     } catch {
-      // Keep empty list if network fails
+      setConversationsError("Network error while loading conversations.");
+    } finally {
+      setLoadingConversations(false);
     }
+  };
+
+  const handleAuthSuccess = async ({ token: nextToken, user: nextUser }) => {
+    localStorage.setItem(TOKEN_KEY, nextToken);
+    setToken(nextToken);
+    setUser(nextUser);
+    setConversations([]);
+    setConversationsError("");
+    setActiveChatId(null);
+    setMessages([]);
+    setMessagesError("");
+    setCheckingAuth(false);
+    await refreshConversations(nextToken);
   };
 
   const handleLogout = async () => {
@@ -287,21 +340,36 @@ function App() {
     });
   };
 
-  const requestAssistantReply = async (chatId, prompt, history, topic) => {
+  const requestAssistantReply = async (
+    chatId,
+    prompt,
+    history,
+    topic,
+    baseMessages,
+    isRetry = false
+  ) => {
+    abortActiveStream();
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+
     setIsLoading(true);
+    setStreamPhase("connecting");
+    setMessagesError("");
     const assistantId = createMessageId("assistant");
     const createdAt = getCurrentTimestamp();
+    const placeholderMessage = {
+      id: assistantId,
+      text: "",
+      sender: "assistant",
+      createdAt,
+      isStreaming: true,
+    };
 
-    setMessages((prev) => [
-      ...prev,
-      {
-        id: assistantId,
-        text: "",
-        sender: "assistant",
-        createdAt,
-        isStreaming: true,
-      },
-    ]);
+    if (activeChatIdRef.current === chatId) {
+      setMessages([...baseMessages, placeholderMessage]);
+    }
+
+    let fullReply = "";
 
     try {
       const response = await fetch(`${API_URL}/chat/stream`, {
@@ -310,11 +378,13 @@ function App() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
+        signal: controller.signal,
         body: JSON.stringify({
           message: prompt,
           history,
           topic,
           conversation_id: chatId,
+          is_retry: isRetry,
         }),
       });
 
@@ -324,33 +394,14 @@ function App() {
       }
 
       if (!response.ok || !response.body) {
-        throw new Error("Backend request failed");
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.detail || "Unable to reach support assistant.");
       }
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
-      let fullReply = "";
       let streamError = "";
-
-      const processLine = (line) => {
-        const trimmed = line.trim();
-        if (!trimmed) return;
-
-        const payload = JSON.parse(trimmed);
-        if (payload.error) {
-          streamError = payload.error;
-          return;
-        }
-        if (payload.delta) {
-          fullReply += payload.delta;
-          setMessages((prev) =>
-            prev.map((item) =>
-              item.id === assistantId ? { ...item, text: fullReply } : item
-            )
-          );
-        }
-      };
 
       while (true) {
         const { done, value } = await reader.read();
@@ -358,49 +409,105 @@ function App() {
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
+
+        let receivedDelta = false;
         for (const line of lines) {
-          processLine(line);
+          const payload = parseStreamLine(line);
+          if (!payload) continue;
+          if (payload.error) {
+            streamError = payload.error;
+          } else if (payload.delta) {
+            fullReply += payload.delta;
+            receivedDelta = true;
+          }
+        }
+
+        if (receivedDelta) {
+          setStreamPhase("streaming");
+          if (activeChatIdRef.current === chatId) {
+            const nextText = fullReply;
+            setMessages((prev) =>
+              prev.map((item) =>
+                item.id === assistantId ? { ...item, text: nextText } : item
+              )
+            );
+          }
         }
       }
 
       if (buffer.trim()) {
-        processLine(buffer);
+        const payload = parseStreamLine(buffer);
+        if (payload?.error) {
+          streamError = payload.error;
+        } else if (payload?.delta) {
+          fullReply += payload.delta;
+          setStreamPhase("streaming");
+        }
       }
 
       if (streamError || !fullReply.trim()) {
-        throw new Error(streamError || "Empty response from AI");
+        throw new Error(streamError || "No response received from AI. Please try again.");
       }
 
-      setMessages((prev) => {
-        const next = prev.map((item) =>
-          item.id === assistantId
-            ? { ...item, text: fullReply, isStreaming: false }
-            : item
-        );
-        upsertConversation(chatId, next, topic);
-        return next;
-      });
+      const finalAssistantMessage = {
+        ...placeholderMessage,
+        text: fullReply,
+        isStreaming: false,
+      };
+      const finalMessages = [...baseMessages, finalAssistantMessage];
+
+      if (activeChatIdRef.current === chatId) {
+        setMessages(finalMessages);
+      }
+      upsertConversation(chatId, finalMessages, topic);
     } catch (error) {
+      if (error?.name === "AbortError") {
+        if (fullReply.trim()) {
+          const stoppedMessage = {
+            ...placeholderMessage,
+            text: fullReply,
+            isStreaming: false,
+            isStopped: true,
+          };
+          const finalMessages = [...baseMessages, stoppedMessage];
+          if (activeChatIdRef.current === chatId) {
+            setMessages(finalMessages);
+          }
+          upsertConversation(chatId, finalMessages, topic);
+        } else if (activeChatIdRef.current === chatId) {
+          setMessages(baseMessages);
+        }
+        return;
+      }
+
       console.error("Error:", error);
-      setMessages((prev) => {
-        const next = prev.map((item) =>
-          item.id === assistantId
-            ? {
-              id: createMessageId("error"),
-              text: "Sorry, something went wrong. Please try again.",
-              sender: "assistant",
-              createdAt: getCurrentTimestamp(),
-              isError: true,
-              retryPrompt: prompt,
-            }
-            : item
-        );
-        upsertConversation(chatId, next, topic);
-        return next;
-      });
+      const errorMessage = {
+        id: createMessageId("error"),
+        text:
+          error?.message ||
+          "Sorry, something went wrong. Please check your connection and try again.",
+        sender: "assistant",
+        createdAt: getCurrentTimestamp(),
+        isError: true,
+        retryPrompt: prompt,
+      };
+      const finalMessages = [...baseMessages, errorMessage];
+
+      if (activeChatIdRef.current === chatId) {
+        setMessages(finalMessages);
+      }
+      upsertConversation(chatId, finalMessages, topic);
     } finally {
-      setIsLoading(false);
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+        setIsLoading(false);
+        setStreamPhase("idle");
+      }
     }
+  };
+
+  const handleStopGenerating = () => {
+    abortActiveStream();
   };
 
   const handleSend = async () => {
@@ -426,17 +533,22 @@ function App() {
 
     const nextMessages = [...messages, userMessage];
     setMessages(nextMessages);
+    setMessagesError("");
     upsertConversation(chatId, nextMessages, activeTopic);
     setInput("");
     setTopicMenuOpen(false);
 
-    await requestAssistantReply(chatId, message, history, activeTopic);
+    await requestAssistantReply(chatId, message, history, activeTopic, nextMessages, false);
   };
 
   const handleRetry = async (errorMsg) => {
     if (isLoading || !errorMsg.retryPrompt) return;
 
     const chatId = activeChatId || createChatId();
+    if (!activeChatId) {
+      activeChatIdRef.current = chatId;
+      setActiveChatId(chatId);
+    }
     const withoutError = messages.filter((item) => item.id !== errorMsg.id);
     const history = withoutError
       .slice(0, -1)
@@ -444,7 +556,14 @@ function App() {
       .map(({ sender, text }) => ({ sender, text }));
 
     setMessages(withoutError);
-    await requestAssistantReply(chatId, errorMsg.retryPrompt, history, activeTopic);
+    await requestAssistantReply(
+      chatId,
+      errorMsg.retryPrompt,
+      history,
+      activeTopic,
+      withoutError,
+      true
+    );
   };
 
   const handleCopy = async (id, text) => {
@@ -460,20 +579,31 @@ function App() {
   };
 
   const handleNewChat = () => {
+    abortActiveStream();
     activeChatIdRef.current = null;
     setActiveChatId(null);
     setMessages([]);
     setLoadingMessages(false);
+    setMessagesError("");
+    setIsLoading(false);
+    setStreamPhase("idle");
     setInput("");
     setActiveTopic("Account help");
     setTopicMenuOpen(false);
   };
 
   const handleSelectConversation = async (conv) => {
+    if (activeChatIdRef.current !== conv.id) {
+      abortActiveStream();
+      setIsLoading(false);
+      setStreamPhase("idle");
+    }
+
     activeChatIdRef.current = conv.id;
     setActiveChatId(conv.id);
     setActiveTopic(conv.topic || "Account help");
     setTopicMenuOpen(false);
+    setMessagesError("");
 
     if (Array.isArray(conv.messages)) {
       setLoadingMessages(false);
@@ -495,7 +625,8 @@ function App() {
       }
 
       if (!response.ok) {
-        throw new Error("Failed to load conversation messages");
+        const errBody = await response.json().catch(() => ({}));
+        throw new Error(errBody.detail || "Failed to load conversation messages.");
       }
 
       const data = await response.json();
@@ -518,6 +649,9 @@ function App() {
       }
     } catch (error) {
       console.error("Failed to load messages:", error);
+      if (activeChatIdRef.current === conv.id) {
+        setMessagesError(error?.message || "Could not load messages for this chat.");
+      }
     } finally {
       if (activeChatIdRef.current === conv.id) {
         setLoadingMessages(false);
@@ -527,6 +661,10 @@ function App() {
 
   const handleDeleteConversation = async (event, chatId) => {
     event.stopPropagation();
+    if (deletingChatId === chatId) return;
+
+    setDeletingChatId(chatId);
+    setConversationsError("");
     try {
       const response = await fetch(`${API_URL}/conversations/${chatId}`, {
         method: "DELETE",
@@ -539,7 +677,7 @@ function App() {
       }
 
       if (!response.ok && response.status !== 404) {
-        return;
+        throw new Error("Could not delete conversation.");
       }
 
       setConversations((prev) => prev.filter((item) => item.id !== chatId));
@@ -548,10 +686,17 @@ function App() {
       }
     } catch (error) {
       console.error("Failed to delete conversation:", error);
+      setConversationsError("Could not delete conversation. Please try again.");
+    } finally {
+      setDeletingChatId((current) => (current === chatId ? null : current));
     }
   };
 
   const handleClearHistory = async () => {
+    if (clearingHistory || conversations.length === 0) return;
+
+    setClearingHistory(true);
+    setConversationsError("");
     try {
       const response = await fetch(`${API_URL}/conversations`, {
         method: "DELETE",
@@ -564,13 +709,16 @@ function App() {
       }
 
       if (!response.ok) {
-        return;
+        throw new Error("Could not clear chat history.");
       }
 
       setConversations([]);
       handleNewChat();
     } catch (error) {
       console.error("Failed to clear conversations:", error);
+      setConversationsError("Could not clear chat history. Please try again.");
+    } finally {
+      setClearingHistory(false);
     }
   };
 
@@ -625,7 +773,26 @@ function App() {
 
         <nav className="conversation-list" aria-label="Recent conversations">
           <p className="section-title">Recent</p>
-          {filteredConversations.length === 0 ? (
+          {conversationsError && (
+            <div className="sidebar-alert" role="alert">
+              <span>{conversationsError}</span>
+              <div className="sidebar-alert-actions">
+                <button type="button" onClick={() => refreshConversations()}>
+                  Retry
+                </button>
+                <button
+                  type="button"
+                  aria-label="Dismiss error"
+                  onClick={() => setConversationsError("")}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+          )}
+          {loadingConversations ? (
+            <p className="empty-history">Loading conversations...</p>
+          ) : filteredConversations.length === 0 ? (
             <p className="empty-history">
               {searchQuery.trim()
                 ? "No matching conversations."
@@ -650,6 +817,7 @@ function App() {
                   type="button"
                   className="delete-chat-btn"
                   aria-label="Delete conversation"
+                  disabled={deletingChatId === conv.id}
                   onClick={(e) => handleDeleteConversation(e, conv.id)}
                 >
                   <Trash2 size={14} />
@@ -663,10 +831,11 @@ function App() {
           <button
             className="settings-btn"
             onClick={handleClearHistory}
+            disabled={clearingHistory || conversations.length === 0}
             title="Clear saved chat history"
           >
             <Settings size={18} />
-            Clear chat history
+            {clearingHistory ? "Clearing history..." : "Clear chat history"}
           </button>
           <div className="profile">
             <span className="avatar">{getInitials(user.name)}</span>
@@ -702,7 +871,12 @@ function App() {
               <div>
                 <strong>Riya · SupportMind Care</strong>
                 <span>
-                  <i /> {isLoading ? "Typing a reply..." : "Online · replies in seconds"}
+                  <i />{" "}
+                  {streamPhase === "connecting"
+                    ? "Connecting..."
+                    : streamPhase === "streaming" || isLoading
+                      ? "Typing a reply..."
+                      : "Online · replies in seconds"}
                 </span>
               </div>
             </div>
@@ -751,8 +925,31 @@ function App() {
 
         <section className="chat-area">
           {loadingMessages ? (
-            <div className="welcome">
-              <p className="welcome-subtitle">Loading conversation...</p>
+            <div className="chat-state-card" role="status">
+              <div className="typing-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </div>
+              <p>Loading conversation...</p>
+            </div>
+          ) : messagesError ? (
+            <div className="chat-state-card error" role="alert">
+              <AlertCircle size={22} />
+              <p>{messagesError}</p>
+              <button
+                type="button"
+                className="action-btn"
+                onClick={() => {
+                  const selected = conversations.find((c) => c.id === activeChatId);
+                  if (selected) {
+                    handleSelectConversation(selected);
+                  }
+                }}
+              >
+                <RotateCcw size={13} />
+                Retry loading
+              </button>
             </div>
           ) : messages.length === 0 ? (
             <div className="welcome">
@@ -812,13 +1009,28 @@ function App() {
                       <span>
                         {senderLabel}
                         {timeLabel ? ` · ${timeLabel}` : ""}
+                        {message.isStopped ? " · Stopped" : ""}
                       </span>
-                      <div className={`message-bubble ${message.sender === "assistant" ? "markdown-body" : ""}`}>
+                      <div
+                        className={`message-bubble ${
+                          message.sender === "assistant" ? "markdown-body" : ""
+                        } ${message.isError ? "error" : ""}`}
+                      >
                         {message.isStreaming && !message.text ? (
-                          <div className="typing-dots" aria-label="Typing">
-                            <span />
-                            <span />
-                            <span />
+                          <div className="typing-status" aria-label="Preparing reply">
+                            <div className="typing-dots">
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                            <span>
+                              {streamPhase === "connecting" ? "Connecting..." : "Thinking..."}
+                            </span>
+                          </div>
+                        ) : message.isError ? (
+                          <div className="error-message-copy">
+                            <AlertCircle size={15} />
+                            <p>{message.text}</p>
                           </div>
                         ) : message.sender === "assistant" ? (
                           <ReactMarkdown>{message.text}</ReactMarkdown>
@@ -864,19 +1076,38 @@ function App() {
           <div className="input-box">
             <input
               type="text"
-              placeholder="Write a message..."
+              placeholder={
+                loadingMessages
+                  ? "Loading conversation..."
+                  : "Write a message..."
+              }
               value={input}
+              maxLength={4000}
+              disabled={loadingMessages}
               onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleSend()}
+              onKeyDown={(e) => e.key === "Enter" && !isLoading && handleSend()}
             />
-            <button
-              className="send-btn"
-              onClick={handleSend}
-              disabled={!input.trim() || isLoading || loadingMessages}
-              aria-label="Send message"
-            >
-              <Send size={18} />
-            </button>
+            {isLoading ? (
+              <button
+                type="button"
+                className="send-btn stop-btn"
+                onClick={handleStopGenerating}
+                aria-label="Stop generating"
+                title="Stop generating"
+              >
+                <Square size={15} fill="currentColor" />
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="send-btn"
+                onClick={handleSend}
+                disabled={!input.trim() || loadingMessages}
+                aria-label="Send message"
+              >
+                <Send size={18} />
+              </button>
+            )}
           </div>
         </div>
       </main>

@@ -258,6 +258,44 @@ button {
   font-size: 13px;
 }
 
+.settings-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.sidebar-alert {
+  margin: 0 6px 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #f0c9c2;
+  background: #fdf3f1;
+  color: #9e3d30;
+  font-size: 11px;
+  line-height: 1.4;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sidebar-alert-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sidebar-alert-actions button {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 2px 4px;
+  display: inline-flex;
+  align-items: center;
+}
+
 .profile {
   width: 100%;
   min-height: 64px;
@@ -492,6 +530,60 @@ button {
   display: flex;
   justify-content: center;
   padding: 38px 24px 24px;
+}
+
+.chat-state-card {
+  margin: auto;
+  padding: 22px 26px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--white);
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  text-align: center;
+  max-width: 380px;
+}
+
+.chat-state-card.error {
+  border-color: #f0c9c2;
+  color: #9e3d30;
+}
+
+.typing-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.message-bubble.error {
+  border-color: #f0c9c2;
+  background: #fdf5f3;
+  color: #9e3d30;
+}
+
+.error-message-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.error-message-copy svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.send-btn.stop-btn {
+  background: #b45348;
+}
+
+.send-btn.stop-btn:hover {
+  background: #9a4238;
 }
 
 .welcome {
@@ -858,7 +950,61 @@ button {
     padding: 24px 14px 12px;
   }
 
-  .welcome {
+  .chat-state-card {
+  margin: auto;
+  padding: 22px 26px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--white);
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  font-size: 13px;
+  text-align: center;
+  max-width: 380px;
+}
+
+.chat-state-card.error {
+  border-color: #f0c9c2;
+  color: #9e3d30;
+}
+
+.typing-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.message-bubble.error {
+  border-color: #f0c9c2;
+  background: #fdf5f3;
+  color: #9e3d30;
+}
+
+.error-message-copy {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.error-message-copy svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.send-btn.stop-btn {
+  background: #b45348;
+}
+
+.send-btn.stop-btn:hover {
+  background: #9a4238;
+}
+
+.welcome {
     padding-bottom: 10px;
   }
 
@@ -1140,4 +1286,17 @@ button {
 
 :root[data-theme="dark"] .welcome h1 {
   color: var(--ink);
+}
+
+:root[data-theme="dark"] .chat-state-card {
+  background: var(--white);
+  border-color: var(--line);
+}
+
+:root[data-theme="dark"] .message-bubble.error,
+:root[data-theme="dark"] .sidebar-alert,
+:root[data-theme="dark"] .chat-state-card.error {
+  background: rgba(180, 83, 72, 0.14);
+  border-color: rgba(240, 201, 194, 0.25);
+  color: #f3b5ad;
 }
