@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from bson import ObjectId
 
@@ -20,6 +21,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from google import genai
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from pydantic import BaseModel, Field
 
 try:
@@ -70,13 +72,10 @@ DEFAULT_THINKING_LEVEL = (
     if any(tag in GEMINI_MODEL for tag in ("3.5-flash-lite", "3.1-flash-lite", "3.6-flash"))
     else "low"
 )
-DEFAULT_GENERATION_CONFIG: dict[str, Any] = {
-    "thinking_level": DEFAULT_THINKING_LEVEL,
-    "max_output_tokens": 1024,
-}
 MAX_MESSAGE_CHARS = 4000
 MAX_HISTORY_MESSAGES = 30
 MAX_HISTORY_CHARS = 24000
+_db_executor = ThreadPoolExecutor(max_workers=4)
 
 TOPIC_GUIDANCE: dict[str, str] = {
     "Account help": "Focus on account access, profile settings, and verification steps.",
@@ -125,6 +124,8 @@ def save_message(
     message_text: str,
     topic: str | None = None,
     dedupe_retry: bool = False,
+    existing_conversation: dict[str, Any] | None = None,
+    conversation_checked: bool = False,
 ):
     if not conversation_id:
         raise HTTPException(
@@ -136,8 +137,10 @@ def save_message(
     now = datetime.now(timezone.utc)
     clean_topic = topic.strip() if topic and topic.strip() else None
 
-    conversation = conversations_collection.find_one(
-        {"_id": conversation_id}
+    conversation = (
+        existing_conversation
+        if conversation_checked
+        else conversations_collection.find_one({"_id": conversation_id})
     )
 
     if conversation and conversation.get("user_id") != user_object_id:
@@ -187,27 +190,6 @@ def save_message(
         "text": message_text,
         "created_at": now,
     })
-
-
-def update_conversation_interaction(
-    conversation_id: str,
-    user_id: str,
-    interaction_id: str | None,
-) -> None:
-    if not conversation_id:
-        return
-
-    user_object_id = ObjectId(user_id)
-    if interaction_id:
-        conversations_collection.update_one(
-            {"_id": conversation_id, "user_id": user_object_id},
-            {"$set": {"last_interaction_id": interaction_id}},
-        )
-    else:
-        conversations_collection.update_one(
-            {"_id": conversation_id, "user_id": user_object_id},
-            {"$unset": {"last_interaction_id": ""}},
-        )
 
 
 def load_authoritative_history(
@@ -283,26 +265,36 @@ def trim_history(history: list[HistoryMessage]) -> tuple[list[HistoryMessage], i
     return kept, omitted_count
 
 
-def build_conversation_steps(
+def build_contents(
     message: str,
     history: list[HistoryMessage]
 ) -> tuple[list[dict[str, Any]], int]:
     kept_history, omitted_count = trim_history(history)
-    steps: list[dict[str, Any]] = []
+    contents: list[dict[str, Any]] = []
 
     for item in kept_history:
-        step_type = "user_input" if item.sender == "user" else "model_output"
-        steps.append({
-            "type": step_type,
-            "content": [{"type": "text", "text": item.text}],
+        role = "user" if item.sender == "user" else "model"
+        contents.append({
+            "role": role,
+            "parts": [{"text": item.text}],
         })
 
-    steps.append({
-        "type": "user_input",
-        "content": [{"type": "text", "text": message}],
+    contents.append({
+        "role": "user",
+        "parts": [{"text": message}],
     })
 
-    return steps, omitted_count
+    return contents, omitted_count
+
+
+def build_generation_config(system_instruction: str) -> genai_types.GenerateContentConfig:
+    return genai_types.GenerateContentConfig(
+        system_instruction=system_instruction,
+        max_output_tokens=1024,
+        thinking_config=genai_types.ThinkingConfig(
+            thinking_level=DEFAULT_THINKING_LEVEL,
+        ),
+    )
 
 
 def build_system_instruction(
@@ -390,70 +382,30 @@ def generate_reply(
     history: list[HistoryMessage] | None = None,
     topic: str | None = None,
     user_name: str | None = None,
-    previous_interaction_id: str | None = None,
     conversation_title: str | None = None,
 ) -> str:
-    conversation_input, omitted_turns = build_conversation_steps(message, history or [])
+    contents, omitted_turns = build_contents(message, history or [])
     system_instruction = build_system_instruction(
         topic=topic,
         user_name=user_name,
-        omitted_turns=omitted_turns if not previous_interaction_id else 0,
+        omitted_turns=omitted_turns,
         conversation_title=conversation_title,
     )
 
     start_time = time.perf_counter()
-    interaction = None
-
-    if previous_interaction_id:
-        try:
-            interaction = client.interactions.create(
-                model=GEMINI_MODEL,
-                input=message,
-                previous_interaction_id=previous_interaction_id,
-                system_instruction=system_instruction,
-                generation_config=DEFAULT_GENERATION_CONFIG,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Stateful interaction %s failed (%s); falling back to full history.",
-                previous_interaction_id,
-                exc,
-            )
-
-    if interaction is None:
-        interaction = client.interactions.create(
-            model=GEMINI_MODEL,
-            input=conversation_input,
-            system_instruction=system_instruction,
-            generation_config=DEFAULT_GENERATION_CONFIG,
-        )
+    response = client.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=contents,
+        config=build_generation_config(system_instruction),
+    )
 
     gemini_time = time.perf_counter() - start_time
     logger.info("Gemini response generation completed in %.2f seconds", gemini_time)
 
-    if not interaction.output_text:
+    if not response.text:
         raise RuntimeError("Gemini returned an empty response")
 
-    return interaction.output_text
-
-
-def _stream_interaction_events(
-    *,
-    model_input: str | list[dict[str, Any]],
-    system_instruction: str,
-    previous_interaction_id: str | None = None,
-):
-    kwargs: dict[str, Any] = {
-        "model": GEMINI_MODEL,
-        "input": model_input,
-        "system_instruction": system_instruction,
-        "generation_config": DEFAULT_GENERATION_CONFIG,
-        "stream": True,
-    }
-    if previous_interaction_id:
-        kwargs["previous_interaction_id"] = previous_interaction_id
-
-    return client.interactions.create(**kwargs)
+    return response.text
 
 
 def stream_reply(
@@ -461,17 +413,10 @@ def stream_reply(
     history: list[HistoryMessage] | None = None,
     topic: str | None = None,
     user_name: str | None = None,
-    previous_interaction_id: str | None = None,
     conversation_title: str | None = None,
 ) -> Iterator[str]:
-    conversation_input, omitted_turns = build_conversation_steps(message, history or [])
-    system_instruction_stateful = build_system_instruction(
-        topic=topic,
-        user_name=user_name,
-        omitted_turns=0,
-        conversation_title=conversation_title,
-    )
-    system_instruction_full = build_system_instruction(
+    contents, omitted_turns = build_contents(message, history or [])
+    system_instruction = build_system_instruction(
         topic=topic,
         user_name=user_name,
         omitted_turns=omitted_turns,
@@ -481,98 +426,28 @@ def stream_reply(
     sent_any = False
     start_time = time.perf_counter()
     first_token_time: float | None = None
-    interaction_id: str | None = None
     usage_summary: dict[str, Any] | None = None
-    stream_error_message: str | None = None
-    stream_error_code: str = "service_unavailable"
-
-    def consume_stream(
-        model_input: str | list[dict[str, Any]],
-        sys_inst: str,
-        prev_id: str | None = None,
-    ):
-        nonlocal sent_any, first_token_time, interaction_id, usage_summary
-        nonlocal stream_error_message, stream_error_code
-
-        for event in _stream_interaction_events(
-            model_input=model_input,
-            system_instruction=sys_inst,
-            previous_interaction_id=prev_id,
-        ):
-            event_type = getattr(event, "event_type", None)
-
-            if event_type == "interaction.created":
-                created_interaction = getattr(event, "interaction", None)
-                if created_interaction and getattr(created_interaction, "id", None):
-                    interaction_id = created_interaction.id
-
-            elif (
-                event_type == "step.delta"
-                and getattr(getattr(event, "delta", None), "type", None) == "text"
-            ):
-                chunk = getattr(event.delta, "text", "")
-                if chunk:
-                    if first_token_time is None:
-                        first_token_time = time.perf_counter() - start_time
-                    sent_any = True
-                    yield json.dumps({"delta": chunk}) + "\n"
-
-            elif event_type == "interaction.completed":
-                completed = getattr(event, "interaction", None)
-                if completed:
-                    if getattr(completed, "id", None):
-                        interaction_id = completed.id
-                    usage = getattr(completed, "usage", None)
-                    if usage is not None:
-                        usage_summary = {
-                            "input_tokens": getattr(usage, "total_input_tokens", None),
-                            "output_tokens": getattr(usage, "total_output_tokens", None),
-                            "total_tokens": getattr(usage, "total_tokens", None),
-                        }
-
-            elif event_type == "error":
-                err_obj = getattr(event, "error", None)
-                raw_msg = getattr(err_obj, "message", None) or "AI stream encountered an error."
-                raw_code = getattr(err_obj, "code", None) or "stream_error"
-                logger.error("Gemini stream error event (%s): %s", raw_code, raw_msg)
-                stream_error_code = str(raw_code)
-                if "rate" in raw_msg.lower() or "quota" in raw_msg.lower():
-                    stream_error_message = (
-                        "AI service is receiving too many requests right now. Please wait a moment and try again."
-                    )
-                    stream_error_code = "rate_limited"
-                elif "deadline" in raw_msg.lower() or "timeout" in raw_msg.lower():
-                    stream_error_message = "The AI response took too long. Please try again."
-                    stream_error_code = "timeout"
-                else:
-                    stream_error_message = "AI service is temporarily unavailable. Please try again."
 
     try:
-        used_fallback = False
-        if previous_interaction_id:
-            try:
-                yield from consume_stream(
-                    message,
-                    system_instruction_stateful,
-                    previous_interaction_id,
-                )
-            except Exception as exc:
-                if sent_any:
-                    raise
-                logger.warning(
-                    "Stateful stream %s failed before output (%s); falling back to history steps.",
-                    previous_interaction_id,
-                    exc,
-                )
-                used_fallback = True
-                stream_error_message = None
+        for chunk in client.models.generate_content_stream(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=build_generation_config(system_instruction),
+        ):
+            text_piece = getattr(chunk, "text", None) or ""
+            if text_piece:
+                if first_token_time is None:
+                    first_token_time = time.perf_counter() - start_time
+                sent_any = True
+                yield json.dumps({"delta": text_piece}) + "\n"
 
-        if not previous_interaction_id or used_fallback:
-            yield from consume_stream(
-                conversation_input,
-                system_instruction_full,
-                None,
-            )
+            usage = getattr(chunk, "usage_metadata", None)
+            if usage is not None:
+                usage_summary = {
+                    "input_tokens": getattr(usage, "prompt_token_count", None),
+                    "output_tokens": getattr(usage, "candidates_token_count", None),
+                    "total_tokens": getattr(usage, "total_token_count", None),
+                }
 
         elapsed = time.perf_counter() - start_time
         logger.info(
@@ -582,14 +457,6 @@ def stream_reply(
             usage_summary.get("total_tokens") if usage_summary else None,
         )
 
-        if stream_error_message and not sent_any:
-            yield json.dumps({
-                "error": stream_error_message,
-                "code": stream_error_code,
-                "clear_interaction": bool(previous_interaction_id),
-            }) + "\n"
-            return
-
         if not sent_any:
             yield json.dumps({
                 "error": "No response received from AI. Please try again.",
@@ -598,8 +465,6 @@ def stream_reply(
             return
 
         done_payload: dict[str, Any] = {"done": True}
-        if interaction_id:
-            done_payload["interaction_id"] = interaction_id
         if usage_summary:
             done_payload["usage"] = usage_summary
         yield json.dumps(done_payload) + "\n"
@@ -610,7 +475,6 @@ def stream_reply(
         yield json.dumps({
             "error": err_message,
             "code": err_code,
-            "clear_interaction": bool(previous_interaction_id),
         }) + "\n"
 
 
@@ -707,22 +571,24 @@ def stream_and_save(
     user_name: str,
     conversation_id: str,
     user_id: str,
-    previous_interaction_id: str | None = None,
+    existing_conversation: dict[str, Any] | None = None,
     conversation_title: str | None = None,
     is_retry: bool = False,
 ):
-    # Save user message (avoiding duplicate user rows on retry)
-    save_message(
+    # Save user message concurrently while Gemini begins streaming
+    user_save_future = _db_executor.submit(
+        save_message,
         conversation_id,
         user_id,
         "user",
         message,
         topic,
-        dedupe_retry=is_retry,
+        is_retry,
+        existing_conversation,
+        True,
     )
 
     assistant_response = ""
-    saved_interaction_id: str | None = None
 
     # Stream Gemini response
     for chunk in stream_reply(
@@ -730,7 +596,6 @@ def stream_and_save(
         history,
         topic,
         user_name,
-        previous_interaction_id=previous_interaction_id,
         conversation_title=conversation_title,
     ):
         try:
@@ -739,29 +604,25 @@ def stream_and_save(
             if "delta" in data:
                 assistant_response += data["delta"]
 
-            if data.get("clear_interaction"):
-                update_conversation_interaction(conversation_id, user_id, None)
-
             if data.get("done") and assistant_response:
-                saved_interaction_id = data.get("interaction_id")
+                user_save_future.result()
                 save_message(
                     conversation_id,
                     user_id,
                     "assistant",
                     assistant_response,
-                    topic
+                    topic,
+                    existing_conversation=existing_conversation or {"_id": conversation_id, "user_id": ObjectId(user_id)},
+                    conversation_checked=True,
                 )
-                if saved_interaction_id:
-                    update_conversation_interaction(
-                        conversation_id,
-                        user_id,
-                        saved_interaction_id,
-                    )
 
         except (json.JSONDecodeError, TypeError):
             pass
 
         yield chunk
+
+    if not user_save_future.done():
+        user_save_future.result()
 
 @app.get("/conversations")
 def get_conversations(
@@ -921,19 +782,18 @@ def chat_stream(
         )
 
     authoritative_history = (
-        load_authoritative_history(
-            request.conversation_id,
-            current_user.id,
-            pending_message=message,
-            is_retry=request.is_retry,
+        request.history
+        if request.history
+        else (
+            load_authoritative_history(
+                request.conversation_id,
+                current_user.id,
+                pending_message=message,
+                is_retry=request.is_retry,
+            )
+            if existing_conversation
+            else []
         )
-        if existing_conversation
-        else request.history
-    )
-    previous_interaction_id = (
-        existing_conversation.get("last_interaction_id")
-        if existing_conversation and not request.is_retry
-        else None
     )
     conversation_title = (
         existing_conversation.get("title")
@@ -949,7 +809,7 @@ def chat_stream(
             current_user.name,
             request.conversation_id,
             current_user.id,
-            previous_interaction_id=previous_interaction_id,
+            existing_conversation=existing_conversation,
             conversation_title=conversation_title,
             is_retry=request.is_retry,
         ),

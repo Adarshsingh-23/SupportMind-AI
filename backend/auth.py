@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import re
 import secrets
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -17,9 +19,13 @@ except ImportError:
     from database import sessions_collection, users_collection
 
 SESSION_TTL_DAYS = 7
+SESSION_CACHE_TTL_SECONDS = 30.0
+SESSION_CACHE_MAX_SIZE = 512
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 bearer_scheme = HTTPBearer(auto_error=False)
+_session_cache_lock = threading.Lock()
+_session_cache: dict[str, tuple["UserOut", datetime, float]] = {}
 
 
 class SignupRequest(BaseModel):
@@ -146,7 +152,10 @@ def login_user(payload: LoginRequest) -> dict:
 
 
 def revoke_session(token: str) -> None:
-    sessions_collection.delete_one({"token_hash": _hash_token(token)})
+    token_hash = _hash_token(token)
+    with _session_cache_lock:
+        _session_cache.pop(token_hash, None)
+    sessions_collection.delete_one({"token_hash": token_hash})
 
 
 def get_current_user(
@@ -160,6 +169,16 @@ def get_current_user(
 
     token_hash = _hash_token(credentials.credentials)
     now = datetime.now(timezone.utc)
+    now_mono = time.monotonic()
+
+    with _session_cache_lock:
+        cached = _session_cache.get(token_hash)
+        if cached is not None:
+            cached_user, cached_expires_at, cached_until = cached
+            if cached_expires_at > now and cached_until > now_mono:
+                return cached_user
+            _session_cache.pop(token_hash, None)
+
     session = sessions_collection.find_one({"token_hash": token_hash})
     if not session:
         raise HTTPException(
@@ -185,4 +204,13 @@ def get_current_user(
             detail="Session expired or invalid. Please log in again.",
         )
 
-    return UserOut(id=str(user["_id"]), name=user["name"], email=user["email"])
+    user_out = UserOut(id=str(user["_id"]), name=user["name"], email=user["email"])
+    with _session_cache_lock:
+        if len(_session_cache) >= SESSION_CACHE_MAX_SIZE:
+            _session_cache.clear()
+        _session_cache[token_hash] = (
+            user_out,
+            expires_at,
+            now_mono + SESSION_CACHE_TTL_SECONDS,
+        )
+    return user_out
